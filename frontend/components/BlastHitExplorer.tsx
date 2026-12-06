@@ -1,74 +1,158 @@
 import React, { useEffect, useState } from 'react';
-import { Search, ExternalLink, Dna } from 'lucide-react';
+import { Dna } from 'lucide-react';
 import { apiService } from '../services/api';
 
 interface BlastHitExplorerProps {
   tenantId: string;
   jobId: string | null;
+  jobComplete: boolean;
+  sequenceType: 'dna' | 'rna' | 'protein';
 }
 
-export const BlastHitExplorer: React.FC<BlastHitExplorerProps> = ({ tenantId, jobId }) => {
-  const [hits, setHits] = useState<any[]>([]);
+interface BlastHit {
+  qseqid: string;
+  sseqid: string;
+  pident: number;
+  length: number;
+  qstart: number;
+  qend: number;
+  sstart: number;
+  send: number;
+  bitscore: number;
+  evalue: number;
+}
+
+export const selectPotentialFragment = (hits: readonly BlastHit[]): BlastHit | null =>
+  hits.reduce<BlastHit | null>((best, hit) => {
+    if (!best) return hit;
+    if (hit.evalue !== best.evalue) return hit.evalue < best.evalue ? hit : best;
+    if (hit.bitscore !== best.bitscore) return hit.bitscore > best.bitscore ? hit : best;
+    return hit.length > best.length ? hit : best;
+  }, null);
+
+export const BlastHitExplorer: React.FC<BlastHitExplorerProps> = ({
+  tenantId,
+  jobId,
+  jobComplete,
+  sequenceType,
+}) => {
+  const [hits, setHits] = useState<BlastHit[]>([]);
   const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [engineName, setEngineName] = useState<string | null>(null);
+  const [referenceDatasetCount, setReferenceDatasetCount] = useState(0);
+  const potentialFragment = selectPotentialFragment(hits);
+  const sequenceUnit = sequenceType === 'protein' ? 'aa' : 'nt';
 
   useEffect(() => {
-    if (!jobId) return;
+    if (!jobId || !jobComplete) {
+      setHits([]);
+      setLoading(Boolean(jobId));
+      setErrorMessage(null);
+      setEngineName(null);
+      setReferenceDatasetCount(0);
+      return;
+    }
+
+    let active = true;
     setLoading(true);
+    setErrorMessage(null);
+    setEngineName(null);
     apiService.getJobResults(jobId, tenantId)
-      .then((res) => setHits(res.hits || []))
-      .catch(() => setHits([]))
-      .finally(() => setLoading(false));
-  }, [jobId, tenantId]);
+      .then((res) => {
+        if (active) {
+          setHits(res.hits || []);
+          setEngineName(res.engine_name || null);
+          setReferenceDatasetCount(res.reference_dataset_count || 0);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) setErrorMessage(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => { active = false; };
+  }, [jobId, tenantId, jobComplete]);
 
   if (!jobId) return null;
 
   return (
-    <div style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: '12px', padding: '1.5rem', marginBottom: '1.5rem' }}>
-      <h2 style={{ fontSize: '1.25rem', fontWeight: 600, color: '#f8fafc', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-        <Dna color="#34d399" size={22} />
-        BLAST Similarity Hit Explorer (Structured Parquet Records)
-      </h2>
+    <section className="panel results-panel" aria-labelledby="results-title">
+      <header className="panel-header">
+        <h2 className="panel-title" id="results-title"><Dna size={21} aria-hidden="true" /> Sequence similarity results</h2>
+      </header>
+
+      {!loading && !errorMessage && (
+        <aside className="fragment-signal" aria-label="Potential biological signal" role="status">
+          <strong className="fragment-signal__title">Potential fragment signal</strong>
+          {potentialFragment ? (
+            <>
+              <p>
+                Candidate alignment: <code>{potentialFragment.sseqid}</code>, query {potentialFragment.qstart}..{potentialFragment.qend} {sequenceUnit},
+                {' '}{potentialFragment.pident.toFixed(1)}% identity, E-value {potentialFragment.evalue.toExponential(2)}.
+              </p>
+              <span>Sequence similarity is evidence for review, not proof of biological function.</span>
+              {engineName === 'GISAP deterministic exact-seed matcher' && (
+                <span>Local fallback E-values are estimates; use NCBI BLAST+ for statistical significance.</span>
+              )}
+            </>
+          ) : (
+            <>
+              <p>
+                {referenceDatasetCount === 0
+                  ? 'No prior validated sequences compatible with this search are available in this project.'
+                  : 'No matching fragment was found in the prior validated sequences for this project.'}
+              </p>
+              <span>This does not rule out biological relevance; it only describes this reference set.</span>
+            </>
+          )}
+        </aside>
+      )}
 
       {loading ? (
-        <div style={{ padding: '2rem', textAlign: 'center', color: '#94a3b8' }}>Loading analytical hits from S3...</div>
+        <div className="empty-state"><span className="pixel-loader" aria-hidden="true" /> {jobComplete ? 'Loading analytical hits from S3...' : 'Waiting for analysis to complete...'}</div>
+      ) : errorMessage ? (
+        <div className="inline-alert" role="alert">Could not load BLAST results: {errorMessage}</div>
       ) : hits.length === 0 ? (
-        <div style={{ padding: '1.5rem', textAlign: 'center', color: '#94a3b8' }}>No hits detected above E-value threshold.</div>
+        <div className="empty-state">No hits detected above E-value threshold.</div>
       ) : (
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.875rem' }}>
+        <div className="table-scroll">
+          <table className="results-table">
             <thead>
-              <tr style={{ borderBottom: '1px solid #475569', color: '#94a3b8' }}>
-                <th style={{ padding: '0.75rem 0.5rem' }}>Query ID</th>
-                <th style={{ padding: '0.75rem 0.5rem' }}>Subject Accession</th>
-                <th style={{ padding: '0.75rem 0.5rem' }}>Identity %</th>
-                <th style={{ padding: '0.75rem 0.5rem' }}>Alignment Length</th>
-                <th style={{ padding: '0.75rem 0.5rem' }}>Query Span</th>
-                <th style={{ padding: '0.75rem 0.5rem' }}>Subject Span</th>
-                <th style={{ padding: '0.75rem 0.5rem' }}>Bit Score</th>
-                <th style={{ padding: '0.75rem 0.5rem' }}>E-Value</th>
+              <tr>
+                <th scope="col">Query ID</th>
+                <th scope="col">Subject accession</th>
+                <th scope="col">Identity</th>
+                <th scope="col">Alignment length</th>
+                <th scope="col">Query span</th>
+                <th scope="col">Subject span</th>
+                <th scope="col">Bit score</th>
+                <th scope="col">E-value</th>
               </tr>
             </thead>
             <tbody>
               {hits.map((h, i) => (
-                <tr key={i} style={{ borderBottom: '1px solid #334155', color: '#f1f5f9' }}>
-                  <td style={{ padding: '0.75rem 0.5rem', fontWeight: 500, color: '#38bdf8' }}>{h.qseqid}</td>
-                  <td style={{ padding: '0.75rem 0.5rem', fontWeight: 500, color: '#a78bfa' }}>{h.sseqid}</td>
-                  <td style={{ padding: '0.75rem 0.5rem' }}>
-                    <span style={{ padding: '0.2rem 0.5rem', borderRadius: '4px', background: h.pident >= 90 ? 'rgba(34, 197, 94, 0.2)' : 'rgba(234, 179, 8, 0.2)', color: h.pident >= 90 ? '#4ade80' : '#facc15' }}>
+                <tr key={i}>
+                  <td className="sequence-id">{h.qseqid}</td>
+                  <td className="accession-id">{h.sseqid}</td>
+                  <td>
+                    <span className={`identity-score ${h.pident >= 90 ? 'identity-score--high' : 'identity-score--medium'}`}>
                       {h.pident.toFixed(1)}%
                     </span>
                   </td>
-                  <td style={{ padding: '0.75rem 0.5rem' }}>{h.length} bp</td>
-                  <td style={{ padding: '0.75rem 0.5rem' }}>{h.qstart}..{h.qend}</td>
-                  <td style={{ padding: '0.75rem 0.5rem' }}>{h.sstart}..{h.send}</td>
-                  <td style={{ padding: '0.75rem 0.5rem', fontWeight: 600 }}>{h.bitscore}</td>
-                  <td style={{ padding: '0.75rem 0.5rem', fontFamily: 'monospace' }}>{h.evalue.toExponential(2)}</td>
+                  <td>{h.length} {sequenceUnit}</td>
+                  <td>{h.qstart}..{h.qend}</td>
+                  <td>{h.sstart}..{h.send}</td>
+                  <td>{h.bitscore}</td>
+                  <td>{h.evalue.toExponential(2)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
-    </div>
+    </section>
   );
 };

@@ -59,6 +59,34 @@
 
 ## 🚀 Quick Start
 
+### One-click Windows launcher
+
+Double-click `start-gisap.bat` from the project folder.
+
+The launcher creates a Python virtual environment, installs dependencies, starts Docker infrastructure when available, starts the FastAPI backend on port `8000`, starts React on port `3000`, and opens the application.
+
+Docker is optional. Without Docker, GISAP automatically uses SQLite and the local filesystem S3 fallback.
+
+## ☁️ Free-tier cloud storage and sequence matching
+
+For a small hosted setup, use **Neon PostgreSQL** for GISAP control metadata and **Cloudflare R2** for raw FASTA/FASTQ files and analysis artifacts. GISAP keeps sequence files in S3-compatible object storage; PostgreSQL stores tenant-scoped dataset, version, job, and provenance records. Sequence alignment runs in the analysis job handler, not inside PostgreSQL. Pricing was checked on 2026-11-18; provider quotas may change.
+
+| Service | Free allowance (current provider pages) | GISAP role |
+|---|---|---|
+| [Neon Free](https://neon.com/pricing) | 1 GB per project (20 GB/account total), 100 compute-hours per project, 5 GB public transfer per project; compute scales to zero after 5 minutes | PostgreSQL control metadata |
+| [Cloudflare R2 Standard](https://developers.cloudflare.com/r2/pricing/) | 10 GB-month storage, 1 million Class A requests, 10 million Class B requests, no egress charge | Raw sequence files and result objects; [S3 API compatible](https://developers.cloudflare.com/r2/api/s3/api/) |
+| [Supabase Free](https://supabase.com/pricing) (alternative) | 500 MB database, 1 GB file storage; inactive projects pause after one week | Single-provider alternative for small metadata/storage needs |
+
+Neon is the recommended database because GISAP already uses PostgreSQL through SQLAlchemy; its pooled connection string can be supplied as `DATABASE_URL`. Copy the connection string from Neon, keep `sslmode=require`, and store it only in `.env` (never commit credentials). The local SQLite fallback is retained for local development and is not used to silently replace a remote PostgreSQL URL.
+
+To use R2, create the GISAP buckets (`raw-sequences`, `intermediates`, `results`, and `reference-dbs`) and set `S3_ENDPOINT` to `https://<account-id>.r2.cloudflarestorage.com`, with R2 access keys in `S3_ACCESS_KEY` and `S3_SECRET_KEY`, and `S3_SECURE=true`.
+
+Analysis compares a new dataset with **previously validated datasets in the same project and tenant**. DNA and RNA use nucleotide matching; protein uses BLASTP against previous protein uploads. A result's “Potential fragment signal” is only a summary of the strongest alignment, not an assertion of biological function. Upload appropriate curated reference sequences into the project before analyzing a first query. Native NCBI BLAST+ is needed for larger references; the local exact-seed fallback is capped at 1 MB and its E-values are estimates. Free-tier quotas are limited and subject to provider changes; monitor usage and do not upload sensitive or regulated data without checking the provider's compliance terms.
+
+### Sequence assistant
+
+The dashboard includes a local, evidence-bounded assistant for validated dataset metadata and saved alignment summaries. It reports the best recorded project match and provenance when available, but does not assign biological function from sequence similarity alone. The assistant does not read raw sequence files, call a language model, or submit questions/sequences to public services. “Worldwide” questions receive an explicit scope limitation and links to NCBI BLAST, NCBI Datasets, and UniProt; those portals are not queried on the user's behalf. To search a curated reference set within GISAP, add its versioned sequences to the same project and tenant before starting analysis.
+
 ### Prerequisites
 - Python 3.14+
 - Node.js 20+
@@ -169,6 +197,7 @@ Performance Benchmark
 | `POST` | `/api/v1/datasets/upload-url` | Presigned S3 upload URL |
 | `POST` | `/api/v1/jobs/submit` | Submit BLAST/annotation job |
 | `GET` | `/api/v1/jobs/{job_id}/results` | Parquet BLAST hits |
+| `POST` | `/api/v1/assistant/sequence` | Tenant-scoped answers from dataset metadata and saved alignment provenance |
 | `POST` | `/api/v1/research/search` | Firecrawl literature search |
 | `POST` | `/api/v1/research/scrape` | Firecrawl citation scrape |
 | `POST` | `/api/v1/research/ai-annotate` | Gemini AI annotation (advisory) |

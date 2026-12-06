@@ -1,0 +1,50 @@
+{
+	"mcpServers": {
+		"agent-browser": {
+			"type": "stdio",
+			"command": "npx",
+			"args": [
+				"-y",
+				"agent-browser-mcp@latest"
+			],
+			"tools": [
+				"*"
+			]
+		},
+		"context7": {
+			"type": "stdio",
+			"command": "npx",
+			"args": [
+				"-y",
+				"@upstash/context7-mcp@latest"
+			],
+			"tools": [
+				"*"
+			]
+		},
+		"playwright": {
+			"type": "stdio",
+			"command": "npx",
+			"args": [
+				"-y",
+				"@playwright/mcp@latest"
+			],
+			"tools": [
+				"*"
+			]
+		},
+		"serena": {
+			"type": "stdio",
+			"command": "uvx",
+			"args": [
+				"--from",
+				"git+https://github.com/oraios/serena",
+				"serena",
+				"start-mcp-server"
+			],
+			"tools": [
+				"*"
+			]
+		}
+	}
+}

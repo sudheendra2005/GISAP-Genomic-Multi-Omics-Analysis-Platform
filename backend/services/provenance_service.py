@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 from backend.database.models import ProvenanceRecord, Job, DatasetVersion, Dataset
 
@@ -15,17 +15,34 @@ class ProvenanceService:
         tool_version: str,
         reference_db_version: str,
         s3_output_uri: str,
-        evidence_type: str = "validated_algorithmic"
+        evidence_type: str = "validated_algorithmic",
+        reference_dataset_versions: Optional[List[Dict[str, str]]] = None,
+        analysis_summary: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Builds W3C PROV-O graph representation and stores in database.
         """
         now = datetime.now(timezone.utc).isoformat()
-        job = db.query(Job).filter(Job.id == job_id).first()
-        ds_ver = db.query(DatasetVersion).filter(DatasetVersion.id == dataset_version_id).first()
-        dataset = db.query(Dataset).filter(Dataset.id == ds_ver.dataset_id).first() if ds_ver else None
+        job = db.query(Job).filter(Job.id == job_id, Job.tenant_id == tenant_id).first()
+        ds_ver = db.query(DatasetVersion).filter(
+            DatasetVersion.id == dataset_version_id,
+            DatasetVersion.tenant_id == tenant_id,
+        ).first()
+        dataset = db.query(Dataset).filter(
+            Dataset.id == ds_ver.dataset_id,
+            Dataset.tenant_id == tenant_id,
+        ).first() if ds_ver else None
 
         provenance_id = job.provenance_id if job else f"prov-{job_id}"
+        reference_dataset_versions = reference_dataset_versions or []
+        reference_entities = {
+            f"dataset:reference:{version['version_id']}": {
+                "prov:id": version["version_id"],
+                "dataset_id": version["dataset_id"],
+                "sha256": version["sha256_hash"],
+            }
+            for version in reference_dataset_versions
+        }
 
         lineage_graph = {
             "w3c_prov": {
@@ -43,7 +60,8 @@ class ProvenanceService:
                     },
                     "reference_db:target": {
                         "version": reference_db_version,
-                        "prov:label": "Target Reference DB"
+                        "prov:label": "Project sequence reference set",
+                        "sequence_versions": reference_dataset_versions,
                     },
                     "artifact:results_parquet": {
                         "s3_output_uri": s3_output_uri,
@@ -71,7 +89,11 @@ class ProvenanceService:
                 },
                 "used": [
                     {"activity": "activity:analysis_run", "entity": "dataset:version"},
-                    {"activity": "activity:analysis_run", "entity": "reference_db:target"}
+                    {"activity": "activity:analysis_run", "entity": "reference_db:target"},
+                    *[
+                        {"activity": "activity:analysis_run", "entity": f"dataset:reference:{version['version_id']}"}
+                        for version in reference_dataset_versions
+                    ],
                 ],
                 "wasDerivedFrom": {
                     "dataset:version": "dataset:raw"
@@ -84,6 +106,9 @@ class ProvenanceService:
                 "timestamp": now
             }
         }
+        if analysis_summary is not None:
+            lineage_graph["w3c_prov"]["entity"]["analysis:summary"] = analysis_summary
+        lineage_graph["w3c_prov"]["entity"].update(reference_entities)
 
         record = ProvenanceRecord(
             tenant_id=tenant_id,

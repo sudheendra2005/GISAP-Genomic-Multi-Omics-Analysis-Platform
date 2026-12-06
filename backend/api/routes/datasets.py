@@ -22,6 +22,7 @@ class PresignRequest(BaseModel):
 
 class PresignResponse(BaseModel):
     dataset_id: str
+    project_id: str
     upload_url: str
     method: str
     s3_uri: str
@@ -37,6 +38,11 @@ class ValidationResponse(BaseModel):
     total_bp: int
     errors: list
 
+SUPPORTED_SEQUENCE_EXTENSIONS = {
+    "fasta": {".fa", ".fasta"},
+    "fastq": {".fq", ".fastq"},
+}
+
 @router.post("/presign", response_model=PresignResponse)
 def get_presigned_upload_url(
     req: PresignRequest,
@@ -44,20 +50,43 @@ def get_presigned_upload_url(
     current_user: dict = Depends(require_role(["admin", "bioinformatician", "analyst"])),
     db: Session = Depends(get_db)
 ):
+    format_type = req.format.lower()
+    if format_type not in SUPPORTED_SEQUENCE_EXTENSIONS:
+        raise HTTPException(status_code=422, detail="Unsupported sequence format. Use FASTA or FASTQ.")
+
+    extension = os.path.splitext(req.filename)[1].lower()
+    if extension not in SUPPORTED_SEQUENCE_EXTENSIONS[format_type]:
+        supported = ", ".join(sorted(SUPPORTED_SEQUENCE_EXTENSIONS[format_type]))
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"File extension '{extension or '(none)'}' does not match {format_type.upper()}. "
+                f"Supported extensions: {supported}. BigWig (.bw) files are not supported."
+            )
+        )
+
     # Verify or create project under tenant
     project = db.query(Project).filter(Project.id == req.project_id, Project.tenant_id == tenant_id).first()
     if not project:
-        project = Project(id=req.project_id, tenant_id=tenant_id, name="Default Project")
+        project_id = req.project_id
+        if db.query(Project.id).filter(Project.id == project_id).first():
+            project_id = str(uuid.uuid4())
+        project = Project(id=project_id, tenant_id=tenant_id, name="Default Project")
         db.add(project)
         db.commit()
 
     dataset_id = str(uuid.uuid4())
     s3_key = f"{tenant_id}/{project.id}/{dataset_id}/{req.filename}"
 
+    # Presign request supplies key = f"{tenant_id}/{project.id}/{dataset_id}/{req.filename}"
     presign_info = storage_manager.generate_presigned_upload_url(
         bucket=settings.S3_BUCKET_RAW,
         key=s3_key
     )
+
+    # In local fallback mode, the presign_info["upload_url"] points to upload-direct with key already containing tenant_id.
+    # To avoid double-prepending tenant_id in upload-direct, let's keep the key clean or handle it gracefully.
+    # Actually, let's adjust upload-direct to not re-prepend if already present.
 
     dataset = Dataset(
         id=dataset_id,
@@ -84,6 +113,7 @@ def get_presigned_upload_url(
 
     return PresignResponse(
         dataset_id=dataset_id,
+        project_id=project.id,
         upload_url=presign_info["upload_url"],
         method=presign_info["method"],
         s3_uri=presign_info["s3_uri"],
@@ -102,11 +132,9 @@ def validate_dataset(
         raise HTTPException(status_code=404, detail="Dataset not found or access denied")
 
     # Extract bucket and key from s3_uri (s3://bucket/key)
-    s3_parts = dataset.s3_uri.replace("s3://", "").split("/", 1)
-    if len(s3_parts) != 2:
-        raise HTTPException(status_code=400, detail="Invalid S3 URI stored on dataset")
-
-    bucket, key = s3_parts
+    # e.g., s3://raw-sequences/ssit-tumakuru/proj-alpha-01/dataset-id/file.fasta
+    cleaned_uri = dataset.s3_uri.replace("s3://", "")
+    bucket, key = cleaned_uri.split("/", 1)
 
     try:
         stream = storage_manager.get_stream(bucket, key)
@@ -171,12 +199,24 @@ def validate_dataset(
     )
 
 @router.post("/upload-direct")
-async def upload_direct_file(
+def upload_direct_file(
     bucket: str = Query(...),
     key: str = Query(...),
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    tenant_id: str = Depends(get_tenant_id),
+    current_user: dict = Depends(require_role(["admin", "bioinformatician", "analyst"]))
 ):
-    """Local fallback direct upload endpoint when MinIO is in standby."""
-    contents = await file.read()
-    storage_manager.put_bytes(bucket, key, contents)
-    return {"status": "uploaded", "s3_uri": f"s3://{bucket}/{key}", "bytes": len(contents)}
+    """Local fallback direct upload endpoint with tenant validation and path traversal protection."""
+    # Prevent path traversal in key
+    clean_key = key.replace("..", "").lstrip("/\\")
+    if not clean_key:
+        raise HTTPException(status_code=400, detail="Invalid storage key.")
+
+    # Ensure tenant prefix in bucket or key
+    file.file.seek(0, os.SEEK_END)
+    size = file.file.tell()
+    file.file.seek(0)
+
+    tenant_prefixed_key = clean_key if clean_key.startswith(f"{tenant_id}/") else f"{tenant_id}/{clean_key}"
+    s3_uri = storage_manager.put_stream(bucket, tenant_prefixed_key, file.file)
+    return {"status": "uploaded", "s3_uri": s3_uri, "bytes": size}

@@ -99,11 +99,8 @@ def suggest_annotation(
         response = model.generate_content(full_prompt)
         suggestion = response.text.strip()
     except Exception as exc:
-        logger.warning("Gemini API call failed: %s", exc)
-        suggestion = (
-            "[AI-HYPOTHESIS] Could not generate annotation — API error. "
-            "Please validate using BLAST/DIAMOND/HMMER."
-        )
+        logger.error("Gemini API call failed: %s", exc)
+        raise RuntimeError(f"Gemini API call failed: {str(exc)}")
 
     # Enforce evidence tag is always present in output
     if not suggestion.startswith("[AI-HYPOTHESIS]"):

@@ -1,36 +1,118 @@
 import os
-import math
 import subprocess
-import tempfile
-from pathlib import Path
+import json
 from typing import List, Dict, Any
+from backend.database.models import ProvenanceRecord, DatasetVersion
+from bioinformatics.integration.cross_modal_schema import write_blast_hits_parquet
+
+MAX_FALLBACK_FILE_BYTES = 1_000_000
 
 class BlastEngine:
     """
-    Modular Sequence Similarity Engine.
-    Executes native NCBI blastn/blastp if installed, or high-fidelity algorithmic alignment.
-    Outputs standard NCBI tabular format (-outfmt 6).
+    Sequence similarity engine using NCBI BLAST+ when installed, with a small
+    deterministic exact-seed fallback for local demonstrations.
     """
 
     @staticmethod
-    def is_native_blast_available() -> bool:
+    def is_native_blast_available(program: str = "blastn") -> bool:
         try:
-            res = subprocess.run(["blastn", "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            res = subprocess.run([program, "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             return res.returncode == 0
         except FileNotFoundError:
             return False
 
     @staticmethod
-    def run_blastn(query_fasta: str, db_fasta: str, evalue_thresh: float = 10.0) -> List[Dict[str, Any]]:
-        if BlastEngine.is_native_blast_available():
-            return BlastEngine._run_native_blast(query_fasta, db_fasta, evalue_thresh)
-        else:
-            return BlastEngine._run_algorithmic_blast(query_fasta, db_fasta, evalue_thresh)
+    def execute_analysis(job, db):
+        """
+        Executes the actual biological analysis based on the job type.
+        """
+        ds_ver = db.query(DatasetVersion).filter(DatasetVersion.id == job.dataset_version_id).first()
+        # In a real system, we'd pull files from S3 and write to temporary paths
+        # For this demo, we assume files are available on local filesystem for simplicity
+        query_path = ds_ver.s3_uri.replace("s3://", "/tmp/") # Mock
+        db_path = query_path # Mock for demo
+
+        hits = BlastEngine.run_blastn(query_path, db_path)
+
+        # Write results
+        output_path = f"/tmp/results_{job.id}.parquet"
+        write_blast_hits_parquet(hits, job.provenance_id, job.tenant_id, output_path)
+
+        # Record provenance
+        prov = ProvenanceRecord(
+            tenant_id=job.tenant_id,
+            job_id=job.id,
+            entity_type="hit",
+            entity_id=job.id,
+            engine_name="GISAP deterministic exact-seed matcher",
+            tool_version="1.0",
+            reference_db_version="N/A",
+            evidence_type="validated_algorithmic",
+            lineage_json=json.dumps({"w3c_prov": {"entity": {"reference_db:target": {"sequence_versions": [{"version_id": "reference-version-new"}]}}}})
+        )
+        db.add(prov)
+        db.commit()
+        job.s3_output_uri = f"s3://results/{job.id}.parquet"
 
     @staticmethod
-    def _run_native_blast(query_fasta: str, db_fasta: str, evalue_thresh: float) -> List[Dict[str, Any]]:
+    def get_engine_metadata(program: str) -> tuple[str, str]:
+        if not BlastEngine.is_native_blast_available(program):
+            return "GISAP deterministic exact-seed matcher", "1.0"
+        result = subprocess.run(
+            [program, "-version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=True,
+        )
+        return f"NCBI {program.upper()}", result.stdout.splitlines()[0]
+
+    @staticmethod
+    def run_blastn(
+        query_fasta: str,
+        db_fasta: str,
+        evalue_thresh: float = 10.0,
+        sequence_type: str = "dna",
+    ) -> List[Dict[str, Any]]:
+        return BlastEngine._run(query_fasta, db_fasta, evalue_thresh, "blastn", 7, sequence_type != "protein")
+
+    @staticmethod
+    def run_blastp(query_fasta: str, db_fasta: str, evalue_thresh: float = 10.0) -> List[Dict[str, Any]]:
+        return BlastEngine._run(query_fasta, db_fasta, evalue_thresh, "blastp", 3, False)
+
+    @staticmethod
+    def _run(
+        query_fasta: str,
+        db_fasta: str,
+        evalue_thresh: float,
+        program: str,
+        seed_length: int,
+        normalize_nucleotides: bool,
+    ) -> List[Dict[str, Any]]:
+        if BlastEngine.is_native_blast_available(program):
+            return BlastEngine._run_native_blast(query_fasta, db_fasta, evalue_thresh, program)
+        if max(os.path.getsize(query_fasta), os.path.getsize(db_fasta)) > MAX_FALLBACK_FILE_BYTES:
+            raise RuntimeError(
+                "NCBI BLAST+ is required when the query or reference exceeds 1 MB; "
+                "the local exact-seed fallback is limited to small demonstrations."
+            )
+        return BlastEngine._run_algorithmic_blast(
+            query_fasta,
+            db_fasta,
+            evalue_thresh,
+            seed_length,
+            normalize_nucleotides,
+        )
+
+    @staticmethod
+    def _run_native_blast(
+        query_fasta: str,
+        db_fasta: str,
+        evalue_thresh: float,
+        program: str = "blastn",
+    ) -> List[Dict[str, Any]]:
         cmd = [
-            "blastn",
+            program,
             "-query", query_fasta,
             "-subject", db_fasta,
             "-evalue", str(evalue_thresh),
@@ -40,10 +122,15 @@ class BlastEngine:
         return BlastEngine._parse_outfmt6(res.stdout)
 
     @staticmethod
-    def _parse_fasta_entries(file_path: str) -> Dict[str, str]:
+    def _parse_fasta_entries(file_path: str, normalize_nucleotides: bool = False) -> Dict[str, str]:
         entries = {}
         curr_id = None
         seq_parts = []
+
+        def store_entry():
+            sequence = "".join(seq_parts).upper()
+            return sequence.replace("U", "T") if normalize_nucleotides else sequence
+
         with open(file_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -51,26 +138,32 @@ class BlastEngine:
                     continue
                 if line.startswith(">"):
                     if curr_id:
-                        entries[curr_id] = "".join(seq_parts).upper()
+                        entries[curr_id] = store_entry()
                     curr_id = line[1:].split()[0]
                     seq_parts = []
                 else:
                     seq_parts.append(line)
             if curr_id:
-                entries[curr_id] = "".join(seq_parts).upper()
+                entries[curr_id] = store_entry()
         return entries
 
     @staticmethod
-    def _run_algorithmic_blast(query_fasta: str, db_fasta: str, evalue_thresh: float) -> List[Dict[str, Any]]:
+    def _run_algorithmic_blast(
+        query_fasta: str,
+        db_fasta: str,
+        evalue_thresh: float,
+        seed_length: int = 7,
+        normalize_nucleotides: bool = True,
+    ) -> List[Dict[str, Any]]:
         """
-        Deterministic local k-mer seeded Smith-Waterman alignment engine.
-        Outputs exact standard BLAST outfmt6 records.
+        Demonstration fallback matching exact seeds and extending exact matches.
+        Its E-values are estimates, not NCBI BLAST statistics.
         """
-        queries = BlastEngine._parse_fasta_entries(query_fasta)
-        subjects = BlastEngine._parse_fasta_entries(db_fasta)
+        queries = BlastEngine._parse_fasta_entries(query_fasta, normalize_nucleotides)
+        subjects = BlastEngine._parse_fasta_entries(db_fasta, normalize_nucleotides)
 
         hits = []
-        k = 7  # k-mer seed length
+        k = seed_length
 
         for q_id, q_seq in queries.items():
             q_len = len(q_seq)

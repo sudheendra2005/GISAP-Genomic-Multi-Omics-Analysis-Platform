@@ -3,6 +3,7 @@ import boto3
 from botocore.client import Config
 from pathlib import Path
 from typing import Optional, BinaryIO
+from urllib.parse import urlparse
 from backend.core.config import settings
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -29,7 +30,13 @@ class StorageManager:
             # Ping bucket list
             self._s3_client.list_buckets()
             self._is_live = True
-        except Exception:
+        except Exception as exc:
+            endpoint_host = urlparse(self.s3_endpoint).hostname
+            if endpoint_host not in {"localhost", "127.0.0.1", "::1"}:
+                raise RuntimeError(
+                    f"Unable to connect to configured object storage endpoint '{endpoint_host or 'unknown'}'"
+                ) from exc
+
             self._is_live = False
             # Ensure local fallback directory structure
             for bucket in [settings.S3_BUCKET_RAW, settings.S3_BUCKET_INTERMEDIATES, settings.S3_BUCKET_RESULTS, settings.S3_BUCKET_REFERENCE]:
@@ -60,9 +67,25 @@ class StorageManager:
         if self._is_live and self._s3_client:
             self._s3_client.put_object(Bucket=bucket, Key=key, Body=data)
         else:
-            dest = LOCAL_S3_FALLBACK_DIR / bucket / key
+            dest = Path(LOCAL_S3_FALLBACK_DIR) / bucket / key
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
+        return s3_uri
+
+    def put_stream(self, bucket: str, key: str, stream: BinaryIO) -> str:
+        """Store a file-like object without buffering the complete object in memory."""
+        s3_uri = f"s3://{bucket}/{key}"
+        if self._is_live and self._s3_client:
+            self._s3_client.upload_fileobj(stream, bucket, key)
+        else:
+            dest = Path(LOCAL_S3_FALLBACK_DIR) / bucket / key
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(dest, "wb") as dst:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
         return s3_uri
 
     def get_stream(self, bucket: str, key: str) -> BinaryIO:
@@ -73,7 +96,7 @@ class StorageManager:
             response = self._s3_client.get_object(Bucket=bucket, Key=key)
             return response["Body"]
         else:
-            local_path = LOCAL_S3_FALLBACK_DIR / bucket / key
+            local_path = Path(LOCAL_S3_FALLBACK_DIR) / bucket / key
             if not local_path.exists():
                 raise FileNotFoundError(f"Storage object not found: {bucket}/{key}")
             return open(local_path, "rb")
@@ -83,7 +106,7 @@ class StorageManager:
         if self._is_live and self._s3_client:
             self._s3_client.upload_file(file_path, bucket, key)
         else:
-            dest = LOCAL_S3_FALLBACK_DIR / bucket / key
+            dest = Path(LOCAL_S3_FALLBACK_DIR) / bucket / key
             dest.parent.mkdir(parents=True, exist_ok=True)
             with open(file_path, "rb") as src, open(dest, "wb") as dst:
                 while chunk := src.read(65536):

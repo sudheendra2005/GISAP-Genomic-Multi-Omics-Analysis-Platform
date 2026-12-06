@@ -8,6 +8,15 @@ export interface PresignRequest {
   filename: string;
 }
 
+export interface PresignResponse {
+  dataset_id: string;
+  project_id: string;
+  upload_url: string;
+  method: 'PUT' | 'POST';
+  s3_uri: string;
+  storage_tier: string;
+}
+
 export interface JobSubmission {
   project_id: string;
   dataset_version_id: string;
@@ -16,8 +25,22 @@ export interface JobSubmission {
   reference_db?: string;
 }
 
+export interface SequenceAssistantRequest {
+  dataset_version_id: string;
+  job_id?: string;
+  question: string;
+}
+
+export interface SequenceAssistantResponse {
+  answer: string;
+  evidence_type: string;
+  evidence: string[];
+  resources: { label: string; url: string }[];
+  data_scope: string;
+}
+
 export const apiService = {
-  async presign(req: PresignRequest, tenantId: string) {
+  async presign(req: PresignRequest, tenantId: string): Promise<PresignResponse> {
     const res = await fetch(`${API_BASE}/datasets/presign`, {
       method: 'POST',
       headers: {
@@ -26,7 +49,16 @@ export const apiService = {
       },
       body: JSON.stringify(req),
     });
-    if (!res.ok) throw new Error(`Failed to request presigned upload: ${res.statusText}`);
+    if (!res.ok) {
+      let message = `Failed to request presigned upload (HTTP ${res.status})`;
+      try {
+        const body = await res.json();
+        if (typeof body.detail === 'string') message = body.detail;
+      } catch {
+        // Keep the HTTP status when the error response is not JSON.
+      }
+      throw new Error(message);
+    }
     return res.json();
   },
 
@@ -67,7 +99,16 @@ export const apiService = {
     const res = await fetch(`${API_BASE}/jobs/${jobId}`, {
       headers: { 'X-Tenant-ID': tenantId },
     });
-    if (!res.ok) throw new Error(`Failed to get status: ${res.statusText}`);
+    if (!res.ok) {
+      let message = `Failed to get status (HTTP ${res.status})`;
+      try {
+        const body = await res.json();
+        if (typeof body.detail === 'string') message = body.detail;
+      } catch {
+        // Keep the HTTP status when the error response is not JSON.
+      }
+      throw new Error(message);
+    }
     return res.json();
   },
 
@@ -84,6 +125,31 @@ export const apiService = {
       headers: { 'X-Tenant-ID': tenantId },
     });
     if (!res.ok) throw new Error(`Failed to get provenance: ${res.statusText}`);
+    return res.json();
+  },
+
+  async askSequenceAssistant(
+    req: SequenceAssistantRequest,
+    tenantId: string,
+  ): Promise<SequenceAssistantResponse> {
+    const res = await fetch(`${API_BASE}/assistant/sequence`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Tenant-ID': tenantId,
+      },
+      body: JSON.stringify(req),
+    });
+    if (!res.ok) {
+      let message = `Assistant request failed (HTTP ${res.status})`;
+      try {
+        const body = await res.json();
+        if (typeof body.detail === 'string') message = body.detail;
+      } catch {
+        // Keep the HTTP status when the error response is not JSON.
+      }
+      throw new Error(message);
+    }
     return res.json();
   },
 };

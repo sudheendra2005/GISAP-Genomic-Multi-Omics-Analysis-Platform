@@ -52,12 +52,20 @@ work/
 .DS_Store
 Thumbs.db
 .idea/
-.vscode/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/mcp.json
 *.swp
 *.swo
 
 # Environment & Secrets
 .env
+
+# Downloaded third-party skill and plugin sources
+.agents/third-party-sources/
 *.pem
 *.key
 *.cert
